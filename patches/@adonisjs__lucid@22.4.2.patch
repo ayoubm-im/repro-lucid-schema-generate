@@ -1,0 +1,159 @@
+diff --git a/build/src/orm/schema_generator/builder.js b/build/src/orm/schema_generator/builder.js
+index e458446339d75eee7ec8a17dab4ff6687b5faf7a..3da51ea27eef61025fb67673620a108fc4fae4ba 100644
+--- a/build/src/orm/schema_generator/builder.js
++++ b/build/src/orm/schema_generator/builder.js
+@@ -144,6 +144,17 @@ export class OrmSchemaBuilder {
+             propertyName = `_${propertyName}`;
+             extraColumnArgs = { columnName };
+         }
++        else if (finalRule.decorators && stringHelpers.snakeCase(propertyName) !== columnName) {
++            /**
++             * When converting the property name back to snake_case does not
++             * reproduce the original database column name (e.g. the column
++             * "player1_id" becomes the property "player1Id", which the naming
++             * strategy would map back to "player_1_id"), set an explicit
++             * columnName so Lucid always targets the correct database column
++             * regardless of how snake_case handles digits.
++             */
++            extraColumnArgs = { columnName };
++        }
+         if (column.nullable && !primaryKeys.includes(columnName)) {
+             tsType += ' | null';
+         }
+@@ -154,10 +165,36 @@ export class OrmSchemaBuilder {
+             column: `  ${decorators}\n  declare ${propertyName}: ${tsType}`,
+         };
+     }
++    /**
++     * Resolve a unique class name for a table.
++     *
++     * `pascalCase(singular(tableName))` alone collides whenever two tables
++     * (in the same schema, or across different schemas — the database
++     * schema is not part of the table identity used here) share the same
++     * name after singularization. When that happens, the database schema
++     * name is prefixed; if a collision still remains (e.g. two tables in
++     * the same schema differing only by case), a numeric suffix is
++     * appended so every generated class name is guaranteed unique.
++     */
++    resolveClassName(tableName, schema, nameCounts, usedNames) {
++        let className = stringHelpers.pascalCase(stringHelpers.singular(tableName));
++        if (nameCounts[className] > 1 && schema) {
++            className = `${stringHelpers.pascalCase(schema)}${className}`;
++        }
++        if (usedNames.has(className)) {
++            const base = className;
++            let suffix = 2;
++            while (usedNames.has(`${base}${suffix}`))
++                suffix += 1;
++            className = `${base}${suffix}`;
++        }
++        usedNames.add(className);
++        return className;
++    }
+     /**
+      * Generate schema for a single table (internal method)
+      */
+-    generateTableSchema(tableName, columns, primaryKeys, importsBag) {
++    generateTableSchema(tableName, columns, primaryKeys, importsBag, schema, connectionName, nameCounts, usedNames) {
+         /**
+          * Resolve the primary key using table-specific or global primaryKey rule
+          */
+@@ -167,7 +204,7 @@ export class OrmSchemaBuilder {
+         const columnNames = Object.keys(columns)
+             .filter((columnName) => !skipColumns.includes(columnName))
+             .sort((a, b) => a.localeCompare(b));
+-        const schema = columnNames.map((columnName) => {
++        const schemaColumns = columnNames.map((columnName) => {
+             const column = columns[columnName];
+             const pkInfo = primaryKeyResult && columnName === primaryKeyResult.columnName
+                 ? primaryKeyResult.columnInfo
+@@ -175,29 +212,41 @@ export class OrmSchemaBuilder {
+             return this.generateColumnSchema(columnName, column, tableName, primaryKeys, pkInfo);
+         });
+         // Add column-specific imports
+-        schema.forEach((col) => {
++        schemaColumns.forEach((col) => {
+             col.imports.forEach((imp) => importsBag.add(imp));
+         });
+-        const className = stringHelpers.pascalCase(stringHelpers.singular(tableName));
++        const className = this.resolveClassName(tableName, schema, nameCounts, usedNames);
++        const tableIdentifier = schema ? `${schema}.${tableName}` : tableName;
+         // Return complete class definition as a single string (compact format)
+         return [
+             `export class ${className}Schema extends BaseModel {`,
+-            `  static $columns = [${schema.map((k) => `'${k.propertyName}'`).join(', ')}] as const`,
++            `  static connection = '${connectionName}'`,
++            `  static table = '${tableIdentifier}'`,
++            ``,
++            `  static $columns = [${schemaColumns.map((k) => `'${k.propertyName}'`).join(', ')}] as const`,
+             `  $columns = ${className}Schema.$columns`,
+-            schema.map((k) => k.column).join('\n'),
++            schemaColumns.map((k) => k.column).join('\n'),
+             '}',
+         ].join('\n');
+     }
+     /**
+      * Generate schemas for multiple tables
+      */
+-    generateSchemas(tables) {
++    generateSchemas(tables, connectionName) {
+         const importsBag = new ImportsBag();
+         const classesToCreate = [];
+         // Add base import
+         importsBag.add({ source: '@adonisjs/lucid/orm', namedImports: ['BaseModel', 'column'] });
++        // Count how many tables would resolve to the same base class name so
++        // that only genuine collisions pay the schema-prefix cost.
++        const nameCounts = {};
++        tables.forEach((table) => {
++            const baseName = stringHelpers.pascalCase(stringHelpers.singular(table.name));
++            nameCounts[baseName] = (nameCounts[baseName] ?? 0) + 1;
++        });
++        const usedNames = new Set();
+         tables.forEach((table) => {
+-            const classDefinition = this.generateTableSchema(table.name, table.columns, table.primaryKeys, importsBag);
++            const classDefinition = this.generateTableSchema(table.name, table.columns, table.primaryKeys, importsBag, table.schema, connectionName, nameCounts, usedNames);
+             classesToCreate.push(classDefinition);
+         });
+         return {
+diff --git a/build/src/orm/schema_generator/generator.js b/build/src/orm/schema_generator/generator.js
+index a7057aceaa955fc10b2d1d87294b5cdaa7155e39..d1f29e2911348a4fa5ca459fe1a875398c0defd9 100644
+--- a/build/src/orm/schema_generator/generator.js
++++ b/build/src/orm/schema_generator/generator.js
+@@ -27,13 +27,17 @@ export class OrmSchemaGenerator extends EventEmitter {
+      * Query client instance
+      */
+     connection;
++    /**
++     * Resolved connection name used for generation
++     */
++    connectionName;
+     constructor(db, application, config) {
+         super();
+         this.db = db;
+         this.application = application;
+         this.config = config;
+-        const connectionName = this.config.connectionName || this.db.primaryConnectionName;
+-        this.connection = this.db.connection(connectionName);
++        this.connectionName = this.config.connectionName || this.db.primaryConnectionName;
++        this.connection = this.db.connection(this.connectionName);
+         this.builder = new OrmSchemaBuilder(this.connection);
+     }
+     /**
+@@ -78,7 +82,7 @@ export class OrmSchemaGenerator extends EventEmitter {
+                 this.connection.getPrimaryKeys(tableLookup),
+             ]);
+             this.emit('table:info', { tableName: name, columns });
+-            return { name, columns, primaryKeys };
++            return { name, schema, columns, primaryKeys };
+         }));
+         return tablesWithColumns;
+     }
+@@ -98,7 +102,7 @@ export class OrmSchemaGenerator extends EventEmitter {
+          * Generate schemas using the builder
+          */
+         this.emit('generating:schema');
+-        const schemas = this.builder.generateSchemas(tables);
++        const schemas = this.builder.generateSchemas(tables, this.connectionName);
+         const output = this.builder.getOutput(schemas);
+         /**
+          * Write to output file

@@ -1,0 +1,25 @@
+{
+  "name": "lucid-schema-generate-repro",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#start/*": "./start/*.js",
+    "#config/*": "./config/*.js",
+    "#database/*": "./database/*.js"
+  },
+  "devDependencies": {
+    "@adonisjs/assembler": "^8.5.0",
+    "@adonisjs/tsconfig": "^2.0.0",
+    "@poppinss/ts-exec": "^1.4.4",
+    "@types/node": "~26.2.0",
+    "typescript": "~6.0.3"
+  },
+  "dependencies": {
+    "@adonisjs/core": "^7.5.0",
+    "@adonisjs/lucid": "^22.4.2",
+    "luxon": "^3.7.2",
+    "pg": "^8.16.0",
+    "reflect-metadata": "^0.2.2"
+  }
+}

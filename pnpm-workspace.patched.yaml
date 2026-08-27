@@ -1,0 +1,8 @@
+allowBuilds:
+  '@swc/core': true
+
+onlyBuiltDependencies:
+  - '@swc/core'
+
+patchedDependencies:
+  '@adonisjs/lucid@22.4.2': patches/@adonisjs__lucid@22.4.2.patch
